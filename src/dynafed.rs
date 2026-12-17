@@ -1114,4 +1114,216 @@ mod tests {
         let decoded: Params = serde_json::from_str(&old_encoded).unwrap();
         assert_eq!(full, decoded);
     }
+
+    fn decode_byte_by_byte<T: encoding::Decode>(
+        bytes: &[u8],
+    ) -> Result<T, <T::Decoder as encoding::Decoder>::Error> {
+        use crate::encoding::Decoder as _;
+
+        let mut decoder = T::decoder();
+        for (idx, byte) in bytes.iter().enumerate() {
+            assert!(decoder.read_limit() > 0);
+            let mut chunk = core::slice::from_ref(byte);
+            let status = decoder.push_bytes(&mut chunk)?;
+            assert!(chunk.is_empty());
+            if status.is_ready() {
+                assert_eq!(idx + 1, bytes.len());
+                assert_eq!(decoder.read_limit(), 0);
+                break;
+            }
+        }
+        decoder.end()
+    }
+
+    fn assert_roundtrip_equiv<T>(val: &T)
+    where
+        T: Encodable + Decodable + encoding::Encode + encoding::Decode + PartialEq + fmt::Debug,
+        <<T as encoding::Decode>::Decoder as encoding::Decoder>::Error: fmt::Debug,
+    {
+        use crate::encoding::Decoder as _;
+
+        let mut bytes = encoding::encode_to_vec(val);
+        assert_eq!(bytes, encode::serialize(val));
+        assert_eq!(encode::deserialize::<T>(&bytes).unwrap(), *val);
+        assert_eq!(encoding::decode_from_slice::<T>(&bytes).unwrap(), *val);
+        assert_eq!(decode_byte_by_byte::<T>(&bytes).unwrap(), *val);
+
+        // Every strict prefix must fail decoding.
+        for prefix_len in 0..bytes.len() {
+            let prefix = &bytes[..prefix_len];
+            assert!(encoding::decode_from_slice::<T>(prefix).is_err());
+            assert!(encode::deserialize::<T>(prefix).is_err());
+            if bytes.len() <= 64 {
+                assert!(decode_byte_by_byte::<T>(prefix).is_err());
+            }
+        }
+
+        // Trailing byte must fail full-slice decoding and stay untouched across repeated pushes.
+        bytes.push(0x00);
+        assert!(encoding::decode_from_slice::<T>(&bytes).is_err());
+        assert!(encode::deserialize::<T>(&bytes).is_err());
+        let mut decoder = T::decoder();
+        let mut remaining = bytes.as_slice();
+        for _ in 0..2 {
+            assert!(decoder.push_bytes(&mut remaining).unwrap().is_ready());
+            assert_eq!(remaining, &[0x00]);
+            assert_eq!(decoder.read_limit(), 0);
+        }
+        assert_eq!(decoder.end().unwrap(), *val);
+    }
+
+    fn assert_roots_match_legacy(full: &FullParams) {
+        fn legacy_hash<E: Encodable>(obj: &E) -> [u8; 32] {
+            let mut engine = sha256d::Hash::engine();
+            obj.consensus_encode(&mut engine).unwrap();
+            sha256d::Hash::from_engine(engine).to_byte_array()
+        }
+
+        let expected_extra = ElidedRoot::from_midstate(crate::fast_merkle_root(&[
+            legacy_hash(&full.fedpeg_program),
+            legacy_hash(&full.fedpegscript),
+            legacy_hash(&full.extension_space),
+        ]));
+        assert_eq!(full.extra_root(), expected_extra);
+
+        let expected_compact = crate::fast_merkle_root(&[
+            legacy_hash(&full.signblockscript),
+            legacy_hash(&full.signblock_witness_limit),
+        ]);
+        let expected_root = ParamsRoot::from_midstate(crate::fast_merkle_root(&[
+            expected_compact.to_parts().0,
+            expected_extra.to_byte_array(),
+        ]));
+        assert_eq!(full.calculate_root(), expected_root);
+        assert_eq!(Params::Full(full.clone()).calculate_root(), expected_root);
+        assert_eq!(full.clone().into_compact().calculate_root(), expected_root);
+    }
+
+    #[test]
+    fn test_encoding_differential_params_and_full_params() {
+        let mut multi_ext: Vec<Vec<u8>> = (0u8..252).map(|i| vec![i]).collect();
+        multi_ext.push(vec![0x77; 254]);
+
+        let full_cases = [
+            FullParams::new(Script::new(), 0, bitcoin::ScriptBuf::new(), vec![], vec![]),
+            FullParams::new(vec![0x51].into(), 1, vec![0x00, 0x14].into(), vec![0xaa], vec![vec![]]),
+            FullParams::new(
+                vec![0x01, 0x02].into(),
+                u32::MAX,
+                vec![0x04, 0x05].into(),
+                vec![0x06, 0x07],
+                vec![vec![0x08, 0x09], vec![], vec![0x0a]],
+            ),
+            // Multi-byte CompactSize on all fields (> 252 bytes) and outer extension_space (253 items).
+            FullParams::new(
+                vec![0x42; 300].into(),
+                0x1234_5678,
+                vec![0x33; 260].into(),
+                vec![0x55; 253],
+                multi_ext,
+            ),
+        ];
+
+        for full in &full_cases {
+            assert_roundtrip_equiv(full);
+            assert_roundtrip_equiv(&Params::Full(full.clone()));
+            assert_roundtrip_equiv(&full.clone().into_compact());
+            assert_roots_match_legacy(full);
+        }
+
+        assert_roundtrip_equiv(&Params::Null);
+        assert_eq!(Params::Null.calculate_root(), ParamsRoot::from_byte_array([0u8; 32]));
+    }
+
+    #[test]
+    fn test_extension_space_encoder_no_empty_chunks() {
+        use crate::encoding::Encoder as _;
+
+        let cases = [
+            vec![],
+            vec![vec![]],
+            vec![vec![], vec![]],
+            vec![vec![1, 2], vec![], vec![3]],
+        ];
+
+        for items in &cases {
+            let mut enc = ExtensionSpaceEncoder::new(items);
+            let mut out = Vec::new();
+            loop {
+                let chunk = enc.current_chunk();
+                assert!(!chunk.is_empty(), "ExtensionSpaceEncoder yielded empty chunk for {:?}", items);
+                out.extend_from_slice(chunk);
+                if enc.advance().has_finished() {
+                    break;
+                }
+            }
+            assert_eq!(out, encode::serialize(items));
+        }
+    }
+
+    #[test]
+    fn test_params_decode_errors() {
+        use std::error::Error as _;
+        use crate::encoding::{Decode as _, Decoder as _};
+
+        // Invalid type tags.
+        for tag in [3u8, 4, 0x7f, 0xff] {
+            assert!(encoding::decode_from_slice::<Params>(&[tag]).unwrap_err().source().is_some());
+            assert!(encode::deserialize::<Params>(&[tag]).is_err());
+
+            let mut dec = Params::decoder();
+            let mut slice: &[u8] = &[tag];
+            let err = dec.push_bytes(&mut slice).unwrap_err();
+            assert!(err.source().is_none());
+            assert!(err.to_string().contains(&format!("0x{:02x}", tag)));
+        }
+
+        // Immediate push_bytes() rejection on non-minimal and oversized (> 4_000_000) CompactSize.
+        let mut compact_dec = Params::decoder();
+        let mut slice: &[u8] = &[1, 0xfd, 0x00, 0x00];
+        let compact_err = compact_dec.push_bytes(&mut slice).unwrap_err();
+        assert!(compact_err.source().is_some());
+        assert!(compact_err.to_string().contains("signblockscript"));
+
+        for bad_full in [
+            &[0u8, 0, 0, 0, 0, 0, 0, 0xfd, 0x00, 0x00][..], // non-minimal extension_space count
+            &[0u8, 0, 0, 0, 0, 0, 0, 0xfe, 0x01, 0x09, 0x3d, 0x00][..], // 4_000_001 items
+        ] {
+            let mut dec = FullParams::decoder();
+            let mut s = bad_full;
+            let err = dec.push_bytes(&mut s).unwrap_err();
+            assert!(err.source().is_some());
+            assert!(err.to_string().contains("extension_space"));
+        }
+
+        // Direct FullParamsDecoderError Display/source for Fields error.
+        let mut dec = FullParams::decoder();
+        let mut s: &[u8] = &[0xfd, 0x00, 0x00];
+        let err = dec.push_bytes(&mut s).unwrap_err();
+        assert!(err.source().is_some());
+        assert!(err.to_string().contains("signblockscript"));
+    }
+
+    #[test]
+    fn test_streaming_preserves_trailing_bytes() {
+        let first = FullParams::new(vec![0x51, 0x52].into(), 100, vec![0x01].into(), vec![], vec![])
+            .into_compact();
+        let second = Params::Full(FullParams::new(
+            vec![0x01].into(),
+            200,
+            vec![0x02].into(),
+            vec![0x03],
+            vec![vec![0x04, 0x05]],
+        ));
+
+        let mut combined = encoding::encode_to_vec(&first);
+        let first_len = combined.len();
+        combined.extend_from_slice(&encoding::encode_to_vec(&second));
+
+        let mut cursor = std::io::Cursor::new(&combined);
+        assert_eq!(encoding::decode_from_read_unbuffered::<Params, _>(&mut cursor).unwrap(), first);
+        assert_eq!(cursor.position() as usize, first_len);
+        assert_eq!(encoding::decode_from_read_unbuffered::<Params, _>(&mut cursor).unwrap(), second);
+        assert_eq!(cursor.position() as usize, combined.len());
+    }
 }

@@ -720,24 +720,27 @@ mod tests {
 
     #[test]
     fn dynafed_block() {
+        fn check_params(header: &BlockHeader) -> (&dynafed::Params, &dynafed::Params) {
+            let current = header.dynafed_current().unwrap();
+            let proposed = header.dynafed_proposed().unwrap();
+            for params in [current, proposed] {
+                let bytes = encode::serialize(params);
+                assert_eq!(crate::encoding::encode_to_vec(params), bytes);
+                assert_eq!(
+                    crate::encoding::decode_from_slice::<dynafed::Params>(&bytes).unwrap(),
+                    *params
+                );
+            }
+            (current, proposed)
+        }
+
         // Copied from elements RPC during a functionary integration test run
         let block: Block = hex_deserialize!(DYNAFED_BLOCK);
 
         // Test that this is a block with compact current params and null proposed params
-        if let ExtData::Dynafed { current, proposed, .. } = block.clone().header.ext {
-            if let dynafed::Params::Compact { signblock_witness_limit, .. } = current {
-                assert_eq!(signblock_witness_limit, 258);
-            } else {
-                panic!("Current block dynafed params not compact");
-            }
-            if let dynafed::Params::Null = proposed {
-                /* pass */
-            } else {
-                panic!("Proposed block dynafed params not compact");
-            }
-        } else {
-            panic!("No dynafed params");
-        }
+        let (current, proposed) = check_params(&block.header);
+        assert!(matches!(current, dynafed::Params::Compact { signblock_witness_limit: 258, .. }));
+        assert!(proposed.is_null());
 
         assert_eq!(
             block.block_hash().to_string(),
@@ -775,20 +778,9 @@ mod tests {
         ");
 
         // Test that this is a block with full current params and full proposed params
-        if let ExtData::Dynafed { current, proposed, .. } = block.clone().header.ext {
-            if let dynafed::Params::Full { .. } = current {
-                /* pass */
-            } else {
-                panic!("Current block dynafed params not full");
-            }
-            if let dynafed::Params::Full { .. } = proposed {
-                /* pass */
-            } else {
-                panic!("Proposed block dynafed params not full");
-            }
-        } else {
-            panic!("No dynafed params");
-        }
+        let (current, proposed) = check_params(&block.header);
+        assert!(current.is_full());
+        assert!(proposed.is_full());
         assert_eq!(
             block.block_hash().to_string(),
             "e9a5176b1690a448f76fb691ab4d516e60e13a6e7a49454c62dbf0d611ffcce7"
